@@ -12,84 +12,125 @@ permissions:
 
 jobs:
   build:
-    name: Build Android APK
+    name: Создать Android APK
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Получение репозитория
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Поиск ZIP и распаковка
       - name: Extract project ZIP
         run: |
-          mkdir -p workspace
-          unzip -q MyLauncher.zip -d workspace
+          echo "Searching for ZIP archives..."
 
-          echo "ZIP extracted successfully"
+          ZIP_FILE=$(find . -type f -iname "*.zip" \
+            -not -path "./.git/*" \
+            -print -quit)
+
+          mkdir -p workspace
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found archive: $ZIP_FILE"
+            unzip -q "$ZIP_FILE" -d workspace
+          else
+            echo "ZIP not found. Checking repository for project..."
+            cp -r . workspace/project 2>/dev/null || true
+          fi
+
+          echo "Files:"
           find workspace -maxdepth 4 -type f | head -100
 
+      # 3. Поиск Gradle проекта
       - name: Find Android project
         id: project
         run: |
           PROJECT_DIR=$(find workspace -type f \
-            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
+            \( -name "settings.gradle" \
+            -o -name "settings.gradle.kts" \) \
             -print -quit | xargs -r dirname)
 
           if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Gradle project not found!"
+            echo "::error::Android Gradle project not found."
+            echo "Check that your ZIP contains settings.gradle."
             exit 1
           fi
 
-          echo "Project: $PROJECT_DIR"
+          echo "Project found: $PROJECT_DIR"
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
+      # 4. Java
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      # 5. Android SDK
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
+      # 6. Установка SDK
       - name: Install Android SDK
         run: |
-          yes | sdkmanager --licenses
+          yes | sdkmanager --licenses || true
+
           sdkmanager \
             "platform-tools" \
+            "platforms;android-34" \
             "platforms;android-35" \
+            "build-tools;34.0.0" \
             "build-tools;35.0.0"
 
+      # 7. Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build APK
+      # 8. Проверка структуры
+      - name: Check project
         working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          if [ -f gradlew ]; then
-            chmod +x gradlew
+          echo "Checking project files..."
+          ls -la
+
+          if [ ! -f "build.gradle" ] && \
+             [ ! -f "build.gradle.kts" ]; then
+            echo "Root build.gradle not found."
+          fi
+
+      # 9. Сборка APK
+      - name: Build Debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
             ./gradlew --no-daemon assembleDebug
           else
             gradle --no-daemon assembleDebug
           fi
 
-      - name: Locate APK
+      # 10. Поиск APK
+      - name: Find APK
         id: apk
         run: |
           APK=$(find "${{ steps.project.outputs.dir }}" \
             -type f \
             -path "*/build/outputs/apk/*" \
-            -name "*.apk" | head -1)
+            -name "*.apk" \
+            -print -quit)
 
           if [ -z "$APK" ]; then
-            echo "APK NOT FOUND!"
+            echo "::error::APK was not generated."
             exit 1
           fi
 
-          echo "APK_PATH=$APK"
+          echo "APK found: $APK"
           echo "path=$APK" >> "$GITHUB_OUTPUT"
 
+      # 11. Загрузка APK
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
