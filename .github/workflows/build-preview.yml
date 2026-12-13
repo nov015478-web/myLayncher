@@ -1,0 +1,271 @@
+name: Build preview APK (menu viewer)
+
+on:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: "26.1.10909125"
+  CMAKE_VERSION: "3.22.1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack zip and generate preview project
+        run: |
+          set -e
+
+          ZIP=$(ls *.zip | head -n1)
+          echo "Using archive: $ZIP"
+          mkdir -p _unz && unzip -q "$ZIP" -d _unz
+
+          CPP_SRC=$(find _unz -type d -name cpp | head -n1)
+          ROOT=$(dirname "$CPP_SRC")
+
+          MAIN=proj/app/src/main
+          mkdir -p $MAIN/res/layout $MAIN/java/com/example/modmenu
+          cp -r "$ROOT/cpp" $MAIN/cpp
+
+          CM=$MAIN/cpp/CMakeLists.txt
+          sed -i '/^set(ENV{/d' $CM
+          sed -i 's|^set(PATTERN_DIRECTORY.*|set(PATTERN_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/PatternScan")|' $CM
+          sed -i 's|^set(DOBBY_DIRECTORY.*|set(DOBBY_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/Dobby")|' $CM
+
+          if [ ! -f $MAIN/cpp/Dobby/CMakeLists.txt ]; then
+            rm -rf $MAIN/cpp/Dobby
+            DOBBY_COMMIT=52cc0286d9709ede91ac84d7260de21d2273b0af
+            mkdir -p $MAIN/cpp/Dobby
+            git -C $MAIN/cpp/Dobby init -q
+            git -C $MAIN/cpp/Dobby remote add origin https://github.com/jmpews/Dobby
+            git -C $MAIN/cpp/Dobby fetch -q --depth 1 origin $DOBBY_COMMIT
+            git -C $MAIN/cpp/Dobby checkout -q FETCH_HEAD
+          fi
+
+          if [ ! -f $MAIN/cpp/PatternScan/CMakeLists.txt ]; then
+            sed -i '/add_subdirectory(${PATTERN_DIRECTORY}/d' $CM
+            sed -i '/^[[:space:]]*pattern[[:space:]]*$/d' $CM
+          fi
+
+          [ -f $MAIN/cpp/native-lib.cpp ] || { echo "::error::native-lib.cpp не найден в архиве (cpp/native-lib.cpp)"; exit 1; }
+
+          # ВАЖНО: это только для превью. Патчим КОПИЮ native-lib.cpp внутри сборки,
+          # оригинал в zip не трогаем. Включаем отрисовку меню без игры и без il2cpp.
+          NL=$MAIN/cpp/native-lib.cpp
+          sed -i 's/std::atomic<uint8_t> bInitializedLoad = 0;/std::atomic<uint8_t> bInitializedLoad = 1; \/\/ PREVIEW PATCH/' "$NL"
+          sed -i 's/std::atomic<uint8_t> s_WaitingForLoad = 1;/std::atomic<uint8_t> s_WaitingForLoad = 0; \/\/ PREVIEW PATCH/' "$NL"
+
+          if ! grep -q "PREVIEW PATCH" "$NL"; then
+            echo "::error::Не удалось найти bInitializedLoad/s_WaitingForLoad для патча. Структура native-lib.cpp изменилась."
+            exit 1
+          fi
+
+          # Небольшой мост: передаёт тач из Java прямо в ImGui, минуя игровой хук ввода
+          cat > $MAIN/cpp/preview_input.cpp <<'EOF'
+          #include <jni.h>
+          #include "imgui.h"
+
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_example_modmenu_MainActivity_nativeTouch(JNIEnv*, jobject, jint action, jfloat x, jfloat y)
+          {
+              if (!ImGui::GetCurrentContext())
+                  return;
+
+              ImGuiIO& io = ImGui::GetIO();
+              io.AddMousePosEvent(x, y);
+              if (action == 0)
+                  io.AddMouseButtonEvent(0, true);
+              else if (action == 1)
+                  io.AddMouseButtonEvent(0, false);
+          }
+          EOF
+
+          cat >> $CM <<'EOF'
+
+          target_sources(${CMAKE_PROJECT_NAME} PRIVATE preview_input.cpp)
+          EOF
+
+          cat > proj/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "modmenu-preview"
+          include ':app'
+          EOF
+
+          cat > proj/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > proj/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          EOF
+
+          cat > proj/app/build.gradle <<EOF
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.example.modmenu'
+              compileSdk 34
+              ndkVersion "$NDK_VERSION"
+              defaultConfig {
+                  applicationId "com.example.modmenu.preview"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+                  ndk { abiFilters "armeabi-v7a" }
+                  externalNativeBuild { cmake { cppFlags "-std=c++17" } }
+              }
+              externalNativeBuild {
+                  cmake {
+                      path "src/main/cpp/CMakeLists.txt"
+                      version "$CMAKE_VERSION"
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > $MAIN/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="ModMenu Preview"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $MAIN/java/com/example/modmenu/MainActivity.java <<'EOF'
+          package com.example.modmenu;
+
+          import android.app.Activity;
+          import android.opengl.GLSurfaceView;
+          import android.os.Bundle;
+          import android.view.MotionEvent;
+
+          import javax.microedition.khronos.egl.EGLConfig;
+          import javax.microedition.khronos.opengles.GL10;
+
+          public class MainActivity extends Activity {
+
+              static {
+                  System.loadLibrary("modmenu");
+              }
+
+              private static native void nativeTouch(int action, float x, float y);
+
+              private GLSurfaceView glView;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+
+                  glView = new GLSurfaceView(this);
+                  glView.setEGLContextClientVersion(2);
+                  glView.setRenderer(new GLSurfaceView.Renderer() {
+                      @Override
+                      public void onSurfaceCreated(GL10 gl, EGLConfig config) {}
+
+                      @Override
+                      public void onSurfaceChanged(GL10 gl, int width, int height) {
+                          gl.glViewport(0, 0, width, height);
+                      }
+
+                      @Override
+                      public void onDrawFrame(GL10 gl) {
+                          // Сама отрисовка меню происходит внутри хука eglSwapBuffers
+                          // из native-lib.cpp, этот Renderer только гоняет кадры.
+                          gl.glClearColor(0.05f, 0.05f, 0.08f, 1f);
+                          gl.glClear(GL10.GL_COLOR_BUFFER_BIT);
+                      }
+                  });
+                  glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+                  setContentView(glView);
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent event) {
+                  final int action;
+                  switch (event.getActionMasked()) {
+                      case MotionEvent.ACTION_DOWN: action = 0; break;
+                      case MotionEvent.ACTION_UP:   action = 1; break;
+                      case MotionEvent.ACTION_MOVE: action = 2; break;
+                      default: return super.onTouchEvent(event);
+                  }
+                  final float x = event.getX();
+                  final float y = event.getY();
+                  glView.queueEvent(() -> nativeTouch(action, x, y));
+                  return true;
+              }
+          }
+          EOF
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install NDK and CMake
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;${{ env.NDK_VERSION }}" "cmake;${{ env.CMAKE_VERSION }}" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle -p proj assembleDebug --continue 2>&1 | tee build.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          grep -E -B2 -A8 "What went wrong|error:|CMake Error|undefined reference|fatal error" build.log | head -80 > errors.txt || true
+          cat errors.txt
+          {
+            echo '### Ошибки сборки'
+            echo '```'
+            cat errors.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: modmenu-preview-debug
+          path: proj/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
