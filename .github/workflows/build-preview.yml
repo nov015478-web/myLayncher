@@ -63,6 +63,23 @@ jobs:
             exit 1
           fi
 
+          # il2cpp_attach() дергает API::il2cpp_domain_get(), который в превью
+          # никогда не назначен (нулевой указатель) -> мгновенный краш на первом кадре.
+          sed -i 's/^\([[:space:]]*\)il2cpp_attach();/\1\/\/ PREVIEW PATCH: il2cpp_attach(); (убран, API не инициализирован без игры)/' "$NL"
+          if ! grep -q "PREVIEW PATCH: il2cpp_attach" "$NL"; then
+            echo "::error::Не удалось найти вызов il2cpp_attach() для патча."
+            exit 1
+          fi
+
+          # FPS-строка дергает функцию по адресу libaddress+offset каждый кадр.
+          # В превью libaddress == 0 -> вызов по произвольному нулевому адресу,
+          # краш на первом же кадре после отрисовки меню. Подставляем 0 вместо dt.
+          sed -i 's/float dt = ((float(\*)(void))(libaddress + 0x3d55718))();/float dt = 0.0f; \/\/ PREVIEW PATCH: без игры нет реального dt/g' "$NL"
+          if ! grep -q "PREVIEW PATCH: без игры нет реального dt" "$NL"; then
+            echo "::error::Не удалось найти вызов FPS-функции (libaddress + 0x3d55718) для патча."
+            exit 1
+          fi
+
           # Небольшой мост: передаёт тач из Java прямо в ImGui, минуя игровой хук ввода
           cat > $MAIN/cpp/preview_input.cpp <<'EOF'
           #include <jni.h>
