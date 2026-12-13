@@ -119,6 +119,7 @@ jobs:
               buildFeatures { viewBinding true }
           }
           dependencies {
+              implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
               implementation 'androidx.appcompat:appcompat:1.7.0'
           }
           EOF
@@ -171,7 +172,17 @@ jobs:
           gradle-version: 8.7
 
       - name: Build debug APK
-        run: gradle -p proj assembleDebug --stacktrace
+        run: gradle -p proj assembleDebug --continue 2>&1 | tee build.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          {
+            echo '### Ошибки сборки'
+            echo '```'
+            grep -E -B2 -A12 "What went wrong|error:|CMake Error|undefined reference|fatal error" build.log | head -150
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
