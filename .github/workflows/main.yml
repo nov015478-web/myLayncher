@@ -46,7 +46,13 @@ jobs:
           # 5. Dobby: если его нет в архиве, качаем
           if [ ! -f $MAIN/cpp/Dobby/CMakeLists.txt ]; then
             rm -rf $MAIN/cpp/Dobby
-            git clone --depth 1 https://github.com/jmpews/Dobby $MAIN/cpp/Dobby
+            # master Dobby не собирается под ARM32, берём коммит марта 2023
+            DOBBY_COMMIT=52cc0286d9709ede91ac84d7260de21d2273b0af
+            mkdir -p $MAIN/cpp/Dobby
+            git -C $MAIN/cpp/Dobby init -q
+            git -C $MAIN/cpp/Dobby remote add origin https://github.com/jmpews/Dobby
+            git -C $MAIN/cpp/Dobby fetch -q --depth 1 origin $DOBBY_COMMIT
+            git -C $MAIN/cpp/Dobby checkout -q FETCH_HEAD
           fi
 
           # 6. Проверки обязательных файлов
