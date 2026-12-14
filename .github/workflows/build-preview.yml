@@ -63,7 +63,103 @@ jobs:
             exit 1
           fi
 
+          # il2cpp_attach() дергает API::il2cpp_domain_get(), который в превью
+          # никогда не назначен (нулевой указатель) -> мгновенный краш на первом кадре.
+          sed -i 's/^\([[:space:]]*\)il2cpp_attach();/\1\/\/ PREVIEW PATCH: il2cpp_attach(); (убран, API не инициализирован без игры)/' "$NL"
+          if ! grep -q "PREVIEW PATCH: il2cpp_attach" "$NL"; then
+            echo "::error::Не удалось найти вызов il2cpp_attach() для патча."
+            exit 1
+          fi
+
+          # FPS-строка дергает функцию по адресу libaddress+offset каждый кадр.
+          # В превью libaddress == 0 -> вызов по произвольному нулевому адресу,
+          # краш на первом же кадре после отрисовки меню. Подставляем 0 вместо dt.
+          sed -i 's/float dt = ((float(\*)(void))(libaddress + 0x3d55718))();/float dt = 0.0f; \/\/ PREVIEW PATCH: без игры нет реального dt/g' "$NL"
+          if ! grep -q "PREVIEW PATCH: без игры нет реального dt" "$NL"; then
+            echo "::error::Не удалось найти вызов FPS-функции (libaddress + 0x3d55718) для патча."
+            exit 1
+          fi
+
           # Небольшой мост: передаёт тач из Java прямо в ImGui, минуя игровой хук ввода
+          # Диагностика: счётчик кадров + результат хука + текущие флаги,
+          # чтобы видеть статус прямо на экране телефона, без adb.
+          sed -i 's/^uintptr_t libaddress = 0x0;$/uintptr_t libaddress = 0x0;\n\/\/ PREVIEW DEBUG\nstatic std::atomic<uint64_t> g_previewFrameCount{0};\nstatic std::atomic<int> g_previewHookResult{-999};/' "$NL"
+          if ! grep -q "PREVIEW DEBUG" "$NL"; then
+            echo "::error::Не удалось найти 'uintptr_t libaddress = 0x0;' для вставки диагностики."
+            exit 1
+          fi
+
+          sed -i 's/while (s_WaitingForLoad)/g_previewFrameCount++;\n    while (s_WaitingForLoad)/' "$NL"
+          if ! grep -q "g_previewFrameCount++;" "$NL"; then
+            echo "::error::Не удалось найти 'while (s_WaitingForLoad)' для счётчика кадров."
+            exit 1
+          fi
+
+          # Хук eglSwapBuffers в превью не нужен и рискован: рисуем меню
+          # напрямую из Java (onDrawFrame), без Dobby. Хук просто отключаем.
+          sed -i 's/DobbyHook(addr, (void\*)_EglSwapBuffers, (void\*\*)&EglSwapBuffers);/\/\/ PREVIEW PATCH: хук отключён, меню рисуется напрямую из onDrawFrame\n        g_previewHookResult = -1;/' "$NL"
+          if ! grep -q "хук отключён" "$NL"; then
+            echo "::error::Не удалось найти установку хука eglSwapBuffers для отключения."
+            exit 1
+          fi
+
+          # JNI_OnLoad хукает RegisterNatives через Dobby сразу при загрузке
+          # библиотеки, до появления хоть одного кадра. Это главный кандидат
+          # на мгновенный краш — отключаем, он всё равно не нужен без игры.
+          sed -i 's/DobbyHook((void \*)env->functions->RegisterNatives, (void \*)_RegisterNatives, (void \*\*)&RegisterNatives);/\/\/ PREVIEW PATCH: хук RegisterNatives отключён (риск краша при загрузке)/' "$NL"
+          if ! grep -q "хук RegisterNatives отключён" "$NL"; then
+            echo "::error::Не удалось найти хук RegisterNatives в JNI_OnLoad для отключения."
+            exit 1
+          fi
+
+          cat >> "$NL" <<'EOF'
+
+          // PREVIEW DEBUG: статус-строка для экрана, без adb и логов
+          extern "C" JNIEXPORT jstring JNICALL
+          Java_com_example_modmenu_MainActivity_nativeDebugStatus(JNIEnv* env, jobject)
+          {
+              char buf[256];
+              snprintf(buf, sizeof(buf),
+                  "frames=%llu hook=%d init=%d wait=%d gui=%d ctx=%d",
+                  (unsigned long long)g_previewFrameCount.load(),
+                  g_previewHookResult.load(),
+                  (int)bInitializedLoad.load(),
+                  (int)s_WaitingForLoad.load(),
+                  (int)s_InitializeGUI.load(),
+                  ImGui::GetCurrentContext() != nullptr ? 1 : 0);
+              return env->NewStringUTF(buf);
+          }
+
+          // PREVIEW: рисуем меню напрямую с GL-потока Java, без хука eglSwapBuffers
+          extern "C" JNIEXPORT void JNICALL
+          Java_com_example_modmenu_MainActivity_nativeRenderFrame(JNIEnv*, jobject, jint width, jint height)
+          {
+              g_previewFrameCount++;
+
+              if (!s_InitializeGUI)
+              {
+                  SetupImGUI(width, height);
+                  s_InitializeGUI = 1;
+              }
+
+              ImGuiIO& io = ImGui::GetIO();
+              io.DisplaySize = ImVec2((float)width, (float)height);
+
+              ImGui_ImplOpenGL3_NewFrame();
+              {
+                  std::lock_guard<std::mutex> lock(imgui_input_mutex);
+                  ImGui::NewFrame();
+              }
+
+              OnRenderGUI();
+
+              ImGui::EndFrame();
+              ImGui::Render();
+              glViewport(0, 0, width, height);
+              ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+          }
+          EOF
+
           cat > $MAIN/cpp/preview_input.cpp <<'EOF'
           #include <jni.h>
           #include "imgui.h"
@@ -167,9 +263,16 @@ jobs:
           package com.example.modmenu;
 
           import android.app.Activity;
+          import android.graphics.Color;
           import android.opengl.GLSurfaceView;
           import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
           import android.view.MotionEvent;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
 
           import javax.microedition.khronos.egl.EGLConfig;
           import javax.microedition.khronos.opengles.GL10;
@@ -181,12 +284,19 @@ jobs:
               }
 
               private static native void nativeTouch(int action, float x, float y);
+              private static native String nativeDebugStatus();
+              private static native void nativeRenderFrame(int width, int height);
 
               private GLSurfaceView glView;
+              private TextView statusView;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private volatile int glWidth = 1, glHeight = 1;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+
+                  FrameLayout root = new FrameLayout(this);
 
                   glView = new GLSurfaceView(this);
                   glView.setEGLContextClientVersion(2);
@@ -196,19 +306,46 @@ jobs:
 
                       @Override
                       public void onSurfaceChanged(GL10 gl, int width, int height) {
+                          glWidth = width;
+                          glHeight = height;
                           gl.glViewport(0, 0, width, height);
                       }
 
                       @Override
                       public void onDrawFrame(GL10 gl) {
-                          // Сама отрисовка меню происходит внутри хука eglSwapBuffers
-                          // из native-lib.cpp, этот Renderer только гоняет кадры.
                           gl.glClearColor(0.05f, 0.05f, 0.08f, 1f);
                           gl.glClear(GL10.GL_COLOR_BUFFER_BIT);
+                          // Меню рисуется прямо здесь, без хука eglSwapBuffers.
+                          nativeRenderFrame(glWidth, glHeight);
                       }
                   });
                   glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
-                  setContentView(glView);
+                  root.addView(glView, new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                  // Статус-строка прямо на экране: не нужен adb, чтобы понять, что происходит.
+                  statusView = new TextView(this);
+                  statusView.setTextColor(Color.GREEN);
+                  statusView.setBackgroundColor(Color.argb(160, 0, 0, 0));
+                  statusView.setTextSize(12);
+                  statusView.setPadding(16, 16, 16, 16);
+                  FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  statusParams.gravity = Gravity.TOP | Gravity.START;
+                  root.addView(statusView, statusParams);
+
+                  setContentView(root);
+
+                  pollStatus();
+              }
+
+              private void pollStatus() {
+                  try {
+                      statusView.setText(nativeDebugStatus());
+                  } catch (Throwable t) {
+                      statusView.setText("status error: " + t);
+                  }
+                  handler.postDelayed(this::pollStatus, 500);
               }
 
               @Override
