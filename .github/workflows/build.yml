@@ -20,16 +20,64 @@ jobs:
         with:
           gradle-version: 8.7
 
+      # Находит проект сам: в корне, в подпапке, или внутри ssb2-build.zip (распаковывать вручную не нужно)
+      - name: Prepare project
+        run: |
+          set -e
+          ROOT="$GITHUB_WORKSPACE"
+          PROJ=""
+          if [ -f "$ROOT/settings.gradle" ]; then
+            PROJ="$ROOT"
+          else
+            F=$(find "$ROOT" -maxdepth 3 -name settings.gradle -not -path '*/.git/*' | head -n1 || true)
+            if [ -n "$F" ]; then
+              PROJ=$(dirname "$F")
+            else
+              Z=$(find "$ROOT" -maxdepth 2 -iname '*.zip' -not -path '*/.git/*' | head -n1 || true)
+              if [ -z "$Z" ]; then
+                echo "::error::Не найден ни settings.gradle, ни .zip с проектом. Залей в репозиторий ssb2-build.zip (или его содержимое)."
+                exit 1
+              fi
+              echo "Распаковываю $Z"
+              mkdir -p "$ROOT/_proj"
+              unzip -oq "$Z" -d "$ROOT/_proj"
+              F=$(find "$ROOT/_proj" -maxdepth 3 -name settings.gradle | head -n1 || true)
+              if [ -z "$F" ]; then
+                echo "::error::В $Z нет settings.gradle"
+                exit 1
+              fi
+              PROJ=$(dirname "$F")
+            fi
+          fi
+          CPP="$PROJ/app/src/main/cpp"
+          # native-lib.cpp / PatternScan, залитые отдельно в репозиторий, подхватываем
+          if [ ! -f "$CPP/native-lib.cpp" ]; then
+            N=$(find "$ROOT" -maxdepth 3 -name native-lib.cpp -not -path "$PROJ/*" -not -path '*/.git/*' | head -n1 || true)
+            [ -n "$N" ] && cp "$N" "$CPP/native-lib.cpp"
+          fi
+          if [ ! -d "$CPP/PatternScan" ]; then
+            P=$(find "$ROOT" -maxdepth 3 -type d -name PatternScan -not -path "$PROJ/*" -not -path '*/.git/*' | head -n1 || true)
+            [ -n "$P" ] && cp -r "$P" "$CPP/PatternScan"
+          fi
+          if [ ! -f "$CPP/native-lib.cpp" ]; then
+            echo "::error::Нет native-lib.cpp. Залей его в репозиторий (в корень или в app/src/main/cpp/)."
+            exit 1
+          fi
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "Проект: $PROJ"
+
       - name: Clone Dobby
         run: |
-          if [ ! -d app/src/main/cpp/Dobby ]; then
-            git clone --depth 1 https://github.com/jmpews/Dobby app/src/main/cpp/Dobby
+          if [ ! -d "$PROJ/app/src/main/cpp/Dobby" ]; then
+            git clone --depth 1 https://github.com/jmpews/Dobby "$PROJ/app/src/main/cpp/Dobby"
           fi
 
       - name: Build APK
+        working-directory: ${{ env.PROJ }}
         run: gradle --no-daemon assembleDebug
 
       - name: Extract libmodmenu.so
+        working-directory: ${{ env.PROJ }}
         run: |
           mkdir -p out/lib/arm64-v8a
           unzip -j app/build/outputs/apk/debug/app-debug.apk "lib/arm64-v8a/*.so" -d out/lib/arm64-v8a
@@ -38,9 +86,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: modmenu-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/app-debug.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: libmodmenu-arm64-v8a
-          path: out/lib/arm64-v8a/*.so
+          path: ${{ env.PROJ }}/out/lib/arm64-v8a/*.so
