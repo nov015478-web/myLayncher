@@ -72,6 +72,25 @@ jobs:
             git clone --depth 1 https://github.com/jmpews/Dobby "$PROJ/app/src/main/cpp/Dobby"
           fi
 
+      # Dobby из master собирает arm64 .asm в формате macOS (@PAGE/@PAGEOFF) - для Android (ELF) это ошибка.
+      # Здесь переписываем синтаксис на ELF, просим собрать Dobby статикой и линковать без символьной подмены.
+      - name: Patch Dobby for Android
+        run: |
+          set -e
+          CPP="$PROJ/app/src/main/cpp"
+          echo "== Dobby CMake: add_library / option =="
+          grep -n "add_library\|option(\|GENERATE_SHARED\|TRAMPOLINE_ASM" "$CPP/Dobby/CMakeLists.txt" || true
+          # 1) ELF-синтаксис вместо Mach-O в .asm
+          for f in $(grep -rl "@PAGE" "$CPP/Dobby" --include=*.asm --include=*.S --include=*.s || true); do
+            echo "patch asm: $f"
+            sed -i -E 's/([A-Za-z0-9_]+|cdecl\([A-Za-z0-9_]+\))@PAGEOFF/:lo12:\1/g; s/([A-Za-z0-9_]+|cdecl\([A-Za-z0-9_]+\))@PAGE/\1/g' "$f"
+          done
+          # 2) Dobby статикой, чтобы не получить отдельный libdobby.so
+          sed -i -E 's/add_library\(dobby SHARED/add_library(dobby STATIC/' "$CPP/Dobby/CMakeLists.txt"
+          grep -q "BUILD_SHARED_LIBS OFF" "$CPP/CMakeLists.txt" || sed -i '/^project(/a set(BUILD_SHARED_LIBS OFF)' "$CPP/CMakeLists.txt"
+          # 3) -Bsymbolic: adrp на символ внутри той же .so
+          grep -q "Bsymbolic" "$CPP/CMakeLists.txt" || echo 'target_link_options(${CMAKE_PROJECT_NAME} PRIVATE -Wl,-Bsymbolic)' >> "$CPP/CMakeLists.txt"
+
       - name: Build APK
         working-directory: ${{ env.PROJ }}
         run: gradle --no-daemon assembleDebug
