@@ -55,11 +55,14 @@ jobs:
             fi
           fi
           CPP="$PROJ/app/src/main/cpp"
-          # native-lib.cpp / PatternScan, залитые отдельно в репозиторий, подхватываем
-          if [ ! -f "$CPP/native-lib.cpp" ]; then
-            N=$(find "$ROOT" -maxdepth 3 -name native-lib.cpp -not -path "$PROJ/*" -not -path '*/.git/*' | head -n1 || true)
-            [ -n "$N" ] && cp "$N" "$CPP/native-lib.cpp"
+          # native-lib.cpp, залитый отдельно в репозиторий, ВСЕГДА заменяет тот, что в проекте/zip
+          N=$(find "$ROOT" -maxdepth 3 -name native-lib.cpp -not -path "$PROJ/*" -not -path '*/.git/*' | head -n1 || true)
+          if [ -n "$N" ]; then
+            mkdir -p "$CPP"
+            cp "$N" "$CPP/native-lib.cpp"
+            echo "native-lib.cpp взят из: $N"
           fi
+          # PatternScan, залитый отдельно, подхватываем
           if [ ! -d "$CPP/PatternScan" ]; then
             P=$(find "$ROOT" -maxdepth 3 -type d -name PatternScan -not -path "$PROJ/*" -not -path '*/.git/*' | head -n1 || true)
             [ -n "$P" ] && cp -r "$P" "$CPP/PatternScan"
@@ -68,6 +71,8 @@ jobs:
             echo "::error::Нет native-lib.cpp. Залей его в репозиторий (в корень или в app/src/main/cpp/)."
             exit 1
           fi
+          echo "== native-lib.cpp в сборке: $(wc -c < "$CPP/native-lib.cpp") байт, md5 $(md5sum "$CPP/native-lib.cpp" | cut -d' ' -f1)"
+          grep -m1 -n "WithstandZ\|Haniball" "$CPP/native-lib.cpp" || true
           echo "PROJ=$PROJ" >> "$GITHUB_ENV"
           echo "Проект: $PROJ"
 
